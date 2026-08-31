@@ -475,6 +475,7 @@ def wait_for_result(request_id, poll_fn, timeout, interval, out_path, demo):
             dest = Path(out_path)
             if dest.suffix.lower() != ".mp4":
                 dest = dest.with_suffix(".mp4")
+            dest.parent.mkdir(parents=True, exist_ok=True)
             if demo or url.startswith("/"):
                 shutil.copyfile(url, dest)
             else:
