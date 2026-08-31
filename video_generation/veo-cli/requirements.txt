@@ -1,0 +1,2 @@
+# No third-party dependencies — Python 3.8+ standard library only.
+# (This file exists purely as a marker; there is nothing to install.)

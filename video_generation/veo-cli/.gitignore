@@ -1,0 +1,7 @@
+# Local secrets & state
+.env
+.veo_jobs.json
+
+# Generated outputs
+*.mp4
+!assets/*.mp4
