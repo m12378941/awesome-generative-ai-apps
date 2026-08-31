@@ -302,16 +302,131 @@ def real_poll(request_id, api_key):
 # --------------------------------------------------------------------------
 
 DEMO_LATENCY = (4.0, 9.0)  # seconds until a demo job "completes"
+DEMO_CACHE = SCRIPT_DIR / ".veo_demo_cache"
+
+
+def find_ffmpeg():
+    """Locate an ffmpeg binary: PATH first, then the imageio-ffmpeg wheel."""
+    p = shutil.which("ffmpeg")
+    if p:
+        return p
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def _demo_zoompan(motion, frames, w, h, fps=24):
+    """One of three Ken Burns motion presets, as a zoompan filter string."""
+    if motion == 1:  # pan left -> right
+        z = 1.20
+        return ("zoompan=z='%.2f':x='(iw-iw/zoom)*on/%d':y='ih/2-(ih/zoom/2)'"
+                ":d=%d:s=%dx%d:fps=%d" % (z, frames, frames, w, h, fps))
+    if motion == 2:  # pan top -> bottom
+        z = 1.20
+        return ("zoompan=z='%.2f':x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*on/%d'"
+                ":d=%d:s=%dx%d:fps=%d" % (z, frames, frames, w, h, fps))
+    # slow center zoom-in (default)
+    return ("zoompan=z='min(zoom+0.0008,1.30)':x='iw/2-(iw/zoom/2)'"
+            ":y='ih/2-(ih/zoom/2)':d=%d:s=%dx%d:fps=%d" % (frames, w, h, fps))
+
+
+def _run_ffmpeg(ff, args_list):
+    import subprocess
+    cmd = [ff, "-y", "-hide_banner", "-loglevel", "error"] + args_list
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        raise RuntimeError("ffmpeg failed: %s" % proc.stderr.decode("utf-8", "replace")[:400])
+
+
+def render_demo_video(image_paths, duration, aspect, request_id):
+    """
+    Animate 1-3 still images into a cinematic mp4 (Ken Burns effect,
+    crossfade slideshow for multiple images). Returns the output path,
+    or None if ffmpeg is unavailable or rendering fails.
+    """
+    ff = find_ffmpeg()
+    if not ff or not image_paths:
+        return None
+    w, h = (720, 1280) if aspect == "9:16" else (1280, 720)
+    fps = 24
+    n = len(image_paths)
+    xfade = 0.5 if n > 1 else 0.0
+    seg_dur = (duration + xfade * (n - 1)) / n
+    frames = max(int(seg_dur * fps), 2)
+
+    DEMO_CACHE.mkdir(parents=True, exist_ok=True)
+    try:
+        segments = []
+        for i, img in enumerate(image_paths[:3]):
+            motion = sum(ord(c) for c in (request_id + str(i))) % 3
+            seg = DEMO_CACHE / ("%s_seg%d.mp4" % (request_id, i))
+            # Fade from black only on the first segment and to black only on
+            # the last, so mid-slideshow crossfades don't flash black.
+            fades = []
+            if i == 0:
+                fades.append("fade=t=in:st=0:d=0.4")
+            if i == n - 1:
+                fades.append("fade=t=out:st=%.2f:d=0.4" % max(seg_dur - 0.5, 0))
+            vf = (
+                "scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
+                "scale=%d:%d,%s,format=yuv420p%s"
+                % (w, h, w, h, w * 2, h * 2, _demo_zoompan(motion, frames, w, h, fps),
+                   ("," + ",".join(fades)) if fades else "")
+            )
+            _run_ffmpeg(ff, ["-i", str(img), "-filter_complex", "[0:v]" + vf + "[v]",
+                             "-map", "[v]", "-r", str(fps), "-t", "%.2f" % seg_dur,
+                             "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+                             str(seg)])
+            segments.append(seg)
+
+        out = DEMO_CACHE / ("%s.mp4" % request_id)
+        if n == 1:
+            shutil.copyfile(segments[0], out)
+        else:
+            inputs = []
+            for s in segments:
+                inputs += ["-i", str(s)]
+            chain = []
+            prev = "[0:v]"
+            offset = 0.0
+            for k in range(1, n):
+                offset += seg_dur - xfade
+                label = "[v%d]" % k if k < n - 1 else "[v]"
+                chain.append("%s[%d:v]xfade=transition=fade:duration=%.2f:offset=%.2f%s"
+                             % (prev, k, xfade, offset, label))
+                prev = label
+            _run_ffmpeg(ff, inputs + ["-filter_complex", ";".join(chain),
+                                      "-map", "[v]", "-r", str(fps),
+                                      "-c:v", "libx264", "-preset", "veryfast",
+                                      "-crf", "26", "-movflags", "+faststart",
+                                      str(out)])
+        return out
+    except Exception as e:
+        warn("demo rendering from your image failed (%s) — using bundled sample" % e)
+        return None
 
 
 def demo_generate(args, mode):
     request_id = "demo-" + secrets.token_hex(6)
     delay = random.uniform(*DEMO_LATENCY)
     aspect = args.aspect if args.aspect in ASPECTS else "16:9"
+
+    # Collect local images so the demo can animate THEM (not a generic sample)
+    sources = []
+    if mode == "image2video" and args.image and not args.image.startswith("http") \
+            and Path(args.image).is_file():
+        sources = [str(Path(args.image).resolve())]
+    elif mode == "reference2video":
+        sources = [str(Path(p).resolve()) for p in (args.images or [])
+                   if not p.startswith("http") and Path(p).is_file()][:3]
+
     jobs_upsert(request_id, {
         "mode": "demo", "command": mode, "created_at": time.time(),
         "ready_after": time.time() + delay, "status": "processing",
         "prompt": args.prompt or "", "aspect": aspect,
+        "duration": int(args.duration), "sources": sources,
     })
     ok("submitted (demo) -> request_id: %s" % request_id)
     return request_id
@@ -327,12 +442,18 @@ def demo_poll(request_id):
     if job["status"] == "failed":
         return {"status": "failed", "error": job.get("error", "demo failure")}
     if time.time() >= job.get("ready_after", 0):
-        clip = "sample_9x16.mp4" if job.get("aspect") == "9:16" else "sample_16x9.mp4"
-        out = str(ASSETS / clip)
-        job.update({"status": "completed", "outputs": [out]})
+        out = None
+        if job.get("sources"):
+            info("  [demo] animating your image with ffmpeg (Ken Burns)...")
+            out = render_demo_video(job["sources"], job.get("duration", 8),
+                                    job.get("aspect", "16:9"), request_id)
+        if out is None:
+            clip = "sample_9x16.mp4" if job.get("aspect") == "9:16" else "sample_16x9.mp4"
+            out = ASSETS / clip
+        job.update({"status": "completed", "outputs": [str(out)]})
         jobs[request_id] = job
         jobs_save(jobs)
-        return {"status": "completed", "outputs": [out]}
+        return {"status": "completed", "outputs": [str(out)]}
     return {"status": "processing"}
 
 
