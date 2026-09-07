@@ -2469,8 +2469,8 @@ var qrcode = function() {
 <body>
 <div class="wrap">
 <div style="background:linear-gradient(135deg,#1c2a4a,#20345e);border:1px solid #2c4070;border-radius:12px;padding:12px 16px;margin-bottom:16px;font-size:.9rem">
- ✅ <b>این فایل کاملاً آفلاین کار می‌کند</b> — همین فایل را دانلود کردی و باز کردی، پس نیازی به سرور یا لینک نیست.
- <span style="color:#8ea0c4">روی دکمهٔ زیر بزن؛ ساخت کلید و ارتباط با Cloudflare داخل همین صفحه انجام می‌شود.</span>
+ ✅ <b>این فایل کاملاً آفلاین کار می‌کند</b> — همهٔ کدها داخل همین فایل است.
+ <span style="color:#8ea0c4">روی دکمهٔ زیر بزن؛ اول پروکسی workers.dev را امتحان می‌کند که معمولاً جواب می‌دهد.</span>
 </div>
   <h1>🔐 کلید کلادفلرت را به کانفیگ WireGuard تبدیل کن</h1>
   <div class="sub">
@@ -2566,11 +2566,19 @@ const $ = id => document.getElementById(id);
 const API_VERSIONS = ["v0a1922", "v0a737"];
 const API_HOST = "https://api.cloudflareclient.com";
 
+// هدرهای موردنیاز API کلادفلر (همان‌هایی که ابزار wgcf می‌فرستد)
+const WARP_SPOOF = JSON.stringify({
+  "user-agent": "okhttp/3.12.1",
+  "cf-client-version": "a-6.3-1922",
+});
+const ZIBRI = "https://test.cors.workers.dev/?";
+
+// ترتیب: اول پروکسی‌هایی که روی Cloudflare Workers هستند (از هر شبکه‌ای در دسترس‌اند)
 const PROXIES = [
-  { label: "اتصال مستقیم", wrap: u => u },
+  { label: "workers.dev (پروکسی CORS)", wrap: u => ZIBRI + u, extra: { "x-cors-headers": WARP_SPOOF } },
   { label: "پروکسی Corsfix", wrap: u => "https://proxy.corsfix.com/?" + u },
-  { label: "پروکسی corsproxy.io", wrap: u => "https://corsproxy.io/?url=" + encodeURIComponent(u) },
-  { label: "پروکسی allorigins", wrap: u => "https://api.allorigins.win/raw?url=" + encodeURIComponent(u) },
+  { label: "پروکسی cors.eu.org", wrap: u => "https://cors.eu.org/" + u },
+  { label: "اتصال مستقیم (بدون CORS)", wrap: u => u, plain: true },
 ];
 
 function setStatus(msg, cls) {
@@ -2581,10 +2589,11 @@ function setStatus(msg, cls) {
 
 function sleep(ms){ return new Promise(r => setTimeout(r, ms)); }
 
-async function tryRequest(url, method, body, contentType, auth) {
+async function tryRequest(url, method, body, contentType, auth, extra) {
   const headers = {};
   if (contentType) headers["Content-Type"] = contentType;
   if (auth) headers["Authorization"] = "Bearer " + auth;
+  if (extra) for (const [k, v] of Object.entries(extra)) headers[k] = v;
   const res = await fetch(url, {
     method,
     headers,
@@ -2601,27 +2610,26 @@ async function tryRequest(url, method, body, contentType, auth) {
 async function callApi(apiVersion, path, method, body, auth) {
   const url = API_HOST + "/" + apiVersion + "/reg" + path;
   const attempts = [];
-  // 1) مستقیم با JSON (اگر CORS اجازه بدهد)
-  attempts.push(["مستقیم (JSON)", () => tryRequest(url, method, body, "application/json", auth)]);
-  // 2) مستقیم با text/plain — بدون preflight
-  attempts.push(["مستقیم (بدون preflight)", () => tryRequest(url, method, body, "text/plain", auth)]);
-  // 3) پروکسی‌های CORS
-  for (const p of PROXIES.slice(1)) {
-    attempts.push([p.label, () => tryRequest(p.wrap(url), method, body, "application/json", auth)]);
+  for (const p of PROXIES) {
+    attempts.push([p.label, () => tryRequest(p.wrap(url), method, body,
+      p.plain ? "text/plain" : "application/json", auth, p.extra)]);
   }
   let lastErr = null;
+  const tried = [];
   for (const [label, fn] of attempts) {
-    setStatus("⏳ در حال اتصال… (" + label + ")\n" + (lastErr ? "نتیجه قبلی: " + lastErr.message : ""));
+    setStatus("⏳ در حال اتصال… (" + label + ")\n" +
+      (lastErr ? "نتیجهٔ قبلی ❌: " + lastErr.message.slice(0, 120) : ""));
     try {
       const data = await fn();
       return { data, via: label };
     } catch (e) {
       lastErr = e;
+      tried.push(label + ": " + e.message.slice(0, 90));
       console.warn(label, e);
     }
-    await sleep(300);
+    await sleep(400);
   }
-  throw new Error("تمام راه‌های اتصال ناموفق بود. آخرین خطا: " + (lastErr ? lastErr.message : "نامشخص"));
+  throw new Error("همهٔ راه‌ها ناموفق بود. جزئیات:\n" + tried.join("\n"));
 }
 
 function fmtQB(s) {
